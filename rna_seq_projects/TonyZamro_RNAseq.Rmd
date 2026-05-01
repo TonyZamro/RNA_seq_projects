@@ -1,0 +1,380 @@
+---
+title: "r_seq_tutorial"
+author: "Tony Zamro"
+date: "2026-04-17"
+output: html_document
+---
+Part 1
+
+Set up libraries to do RNA-seq analysis
+```{r}
+library(limma)
+library(Glimma)
+library(edgeR)
+library(Mus.musculus)
+```
+
+Now download and extract relevant files url
+```{r}
+url <- "https://www.ncbi.nlm.nih.gov/geo/download/?acc=GSE63310&format=file"
+utils::download.file(url, destfile="GSE63310_RAW.tar", mode="wb") 
+utils::untar("GSE63310_RAW.tar", exdir = ".")
+files <- c("GSM1545535_10_6_5_11.txt", "GSM1545536_9_6_5_11.txt", "GSM1545538_purep53.txt",
+  "GSM1545539_JMS8-2.txt", "GSM1545540_JMS8-3.txt", "GSM1545541_JMS8-4.txt",
+  "GSM1545542_JMS8-5.txt", "GSM1545544_JMS9-P7c.txt", "GSM1545545_JMS9-P8c.txt")
+for(i in paste(files, ".gz", sep=""))
+  R.utils::gunzip(i, overwrite=TRUE)
+```
+This bit of code goes through the first file and examines the first 5 rows
+Outputting the gene id, length, and count of occurences
+```{r}
+files <- c("GSM1545535_10_6_5_11.txt", "GSM1545536_9_6_5_11.txt", 
+   "GSM1545538_purep53.txt", "GSM1545539_JMS8-2.txt", 
+   "GSM1545540_JMS8-3.txt", "GSM1545541_JMS8-4.txt", 
+   "GSM1545542_JMS8-5.txt", "GSM1545544_JMS9-P7c.txt", 
+   "GSM1545545_JMS9-P8c.txt")
+read.delim(files[1], nrow=5)
+```
+
+This creates an object that is a matrix version of you data
+```{r}
+x <- readDGE(files, columns=c(1,3))
+class(x)
+dim(x)
+```
+
+This code simply organizes all your sample information across your text files with respect to the group, lane, and associated sample
+
+```{r}
+samplenames <- substring(colnames(x), 12, nchar(colnames(x)))
+samplenames
+colnames(x) <- samplenames
+group <- as.factor(c("LP", "ML", "Basal", "Basal", "ML", "LP", 
+                     "Basal", "ML", "LP"))
+x$samples$group <- group
+lane <- as.factor(rep(c("L004","L006","L008"), c(3,4,2)))
+x$samples$lane <- lane
+x$samples
+```
+
+This code helps to do genome annotation within our dataset using specific organisms like mice
+
+```{r}
+geneid <- rownames(x)
+genes <- select(Mus.musculus, keys=geneid, columns=c("SYMBOL", "TXCHROM"), 
+                keytype="ENTREZID")
+head(genes)
+```
+This helps to remove any gene duplications and keeps only the first occurance
+```{r}
+genes <- genes[!duplicated(genes$ENTREZID),]
+x$genes <- genes
+x
+```
+To account for gene length differences where one gene may have more reads than another we have to transform or normalize the data to correct for this, which is done below
+```{r}
+cpm <- cpm(x)
+lcpm <- cpm(x, log=TRUE)
+```
+Now we try and find the mean and median of the library size and scale it down using 1e-6
+```{r}
+L <- mean(x$samples$lib.size) * 1e-6
+M <- median(x$samples$lib.size) * 1e-6
+c(L, M)
+summary(lcpm)
+```
+There can be cases where no genes are expressed and come out with zero counts so we can simply find how many with this:
+```{r}
+table(rowSums(x$counts==0)==9)
+```
+We can use edgeR to filter these very low or zero counts genes because thay are not of interst and will prevent data from being skewed, providing good mean variablity
+```{r}
+keep.exprs <- filterByExpr(x, group=group)
+x <- x[keep.exprs,, keep.lib.sizes=FALSE]
+dim(x)
+```
+The way the cutoff above works is that 10 counts is the minimum for a group sample size of 3 or more. The gene should be expressed in a meaningful way in at least 3 of the replicates (minimum amout of replicates).If not we filter them out (this gets us to 16624 rows). Below is the visualization.
+```{r}
+lcpm.cutoff <- log2(10/M + 2/L)
+library(RColorBrewer)
+nsamples <- ncol(x)
+col <- brewer.pal(nsamples, "Paired")
+par(mfrow=c(1,2))
+plot(density(lcpm[,1]), col=col[1], lwd=2, ylim=c(0,0.26), las=2, main="", xlab="")
+title(main="A. Raw data", xlab="Log-cpm")
+abline(v=lcpm.cutoff, lty=3)
+for (i in 2:nsamples){
+den <- density(lcpm[,i])
+lines(den$x, den$y, col=col[i], lwd=2)
+}
+legend("topright", samplenames, text.col=col, bty="n")
+lcpm <- cpm(x, log=TRUE)
+plot(density(lcpm[,1]), col=col[1], lwd=2, ylim=c(0,0.26), las=2, main="", xlab="")
+title(main="B. Filtered data", xlab="Log-cpm")
+abline(v=lcpm.cutoff, lty=3)
+for (i in 2:nsamples){
+den <- density(lcpm[,i])
+lines(den$x, den$y, col=col[i], lwd=2)
+}
+legend("topright", samplenames, text.col=col, bty="n")
+```
+The figures above show the difference between genes not filtered and the genes filtered. A large amount of low expressions were at high density and now we can see more clearly in the filtered data where most of the meaningfully expressed genes sit (around a log-cpm of 5)
+
+Below shows the code for normalizing different levels of expression values. You may have one batch of data that is more highly expressed than another which shouldnt be the case. We can use edgeR to correct for this.
+
+```{r}
+x <- calcNormFactors(x, method = "TMM")
+x$samples$norm.factors
+```
+To show what happens when you don't normalize we can duplicate our data to be 5x or 5% the original values
+```{r}
+x2 <- x
+x2$samples$norm.factors <- 1
+x2$counts[,1] <- ceiling(x2$counts[,1]*0.05)
+x2$counts[,2] <- x2$counts[,2]*5
+```
+Now we can visualize what the results look like in a box plot and see that the TMM values for the duplicates are 0.06 and 6.08 when they should be close to 1.
+```{r}
+par(mfrow=c(1,2))
+lcpm <- cpm(x2, log=TRUE)
+boxplot(lcpm, las=2, col=col, main="")
+title(main="A. Example: Unnormalised data",ylab="Log-cpm")
+x2 <- calcNormFactors(x2)  
+x2$samples$norm.factors
+
+lcpm <- cpm(x2, log=TRUE)
+boxplot(lcpm, las=2, col=col, main="")
+title(main="B. Example: Normalised data",ylab="Log-cpm")
+```
+Limma allows for multidimensinal plotting (MDS). MDS will help us understand how are data is clustered together to find relationships. In this example we have 4 dimensions, the first 2 dimesions go by cell type and the last 2 go by sequencing lanes. The first dimension will explain the most about the variation in the data.
+```{r}
+lcpm <- cpm(x, log=TRUE)
+par(mfrow=c(1,2))
+col.group <- group
+levels(col.group) <-  brewer.pal(nlevels(col.group), "Set1")
+col.group <- as.character(col.group)
+col.lane <- lane
+levels(col.lane) <-  brewer.pal(nlevels(col.lane), "Set2")
+col.lane <- as.character(col.lane)
+plotMDS(lcpm, labels=group, col=col.group)
+title(main="A. Sample groups")
+plotMDS(lcpm, labels=lane, col=col.lane, dim=c(3,4))
+title(main="B. Sequencing lanes")
+```
+As shown above the greatest separation is between Basal vs LP and Basal vs ML, meaning you'll see more differential expression between these. The higher the dimension we go the less that is explained and the smaller the range (difficult to find separation).
+
+```{r}
+glMDSPlot(lcpm, labels=paste(group, lane, sep="_"), 
+          groups=x$samples[,c(2,5)], launch=FALSE)
+```
+Above could just provides an interactive MDS plot
+
+Now for differential expression analysis we want to fit a linear model on our data and to start we organize our cell types and lanes into a matrix
+
+```{r}
+design <- model.matrix(~0+group+lane)
+colnames(design) <- gsub("group", "", colnames(design))
+design
+```
+To do a pairwise comparison of contrasts in limma we use this code:
+```{r}
+contr.matrix <- makeContrasts(
+   BasalvsLP = Basal-LP, 
+   BasalvsML = Basal - ML, 
+   LPvsML = LP - ML, 
+   levels = colnames(design))
+contr.matrix
+```
+Voom is a function in limma that allows you to convert your raw counts to log-cpm values and then normalize the values. The graphs below show what happens before voom is used on the data and after.
+```{r}
+par(mfrow=c(1,2))
+v <- voom(x, design, plot=TRUE)
+v
+
+vfit <- lmFit(v, design)
+vfit <- contrasts.fit(vfit, contrasts=contr.matrix)
+efit <- eBayes(vfit)
+plotSA(efit, main="Final model: Mean-variance trend")
+```
+As shown above, you remove the dependence of mean-variance by applying voom (right figure)
+
+Now we can examine the number of DE genes between different cell types 
+```{r}
+summary(decideTests(efit))
+```
+Now we will have to make p-valu adjustments and set a min log-FC requirement, using treat function (the larger the more different between categories) we get less genes that are differentially expressed across the categories
+```{r}
+tfit <- treat(vfit, lfc=1)
+dt <- decideTests(tfit)
+summary(dt)
+```
+```{r}
+de.common <- which(dt[,1]!=0 & dt[,2]!=0)
+length(de.common)
+
+head(tfit$genes$SYMBOL[de.common], n=20)
+```
+Shown above is the number of total genes that are DE genes in basal vs ML and basal vs LP
+
+Venn Diagram simply shows differentially expressed genes between basal vs ML, basal vs LP, and both (DE genes appearing fo both)
+```{r}
+vennDiagram(dt[,1:2], circle.col=c("turquoise", "salmon"))
+```
+
+Now we can write the results to a text file
+
+```{r}
+write.fit(tfit, dt, file="results.txt")
+```
+Using topTreat function we can display the top DE genes across categories based on smallest to largest adjust p-value (significance)
+
+```{r}
+basal.vs.lp <- topTreat(tfit, coef=1, n=Inf)
+basal.vs.ml <- topTreat(tfit, coef=2, n=Inf)
+head(basal.vs.lp)
+head(basal.vs.ml)
+```
+Now we can visualize the top DE genes using a mean-difference plot 
+
+```{r}
+plotMD(tfit, column=1, status=dt[,1], main=colnames(tfit)[1], 
+       xlim=c(-8,13))
+```
+
+Using gplots we can also visualize the top 100 DE genes via a heatmap. The expression patterns for basal vs LP show that ML and LP are very similarily expressed for the top 100 genes.
+```{r}
+library(gplots)
+basal.vs.lp.topgenes <- basal.vs.lp$ENTREZID[1:100]
+i <- which(v$genes$ENTREZID %in% basal.vs.lp.topgenes)
+mycol <- colorpanel(1000,"blue","white","red")
+heatmap.2(lcpm[i,], scale="row",
+   labRow=v$genes$SYMBOL[i], labCol=group, 
+   col=mycol, trace="none", density.info="none", 
+   margin=c(8,6), lhei=c(2,10), dendrogram="column")
+```
+
+PART 2:
+
+Load the necessary packages DESeq2,tidyverse,ggplot2
+```{r}
+library( "DESeq2" )
+library(tidyverse)
+library(ggplot2)
+```
+```{r}
+rna_count_data_path <- 'rna_counts_data.csv'
+rna_data <- read.csv(rna_count_data_path,header=TRUE,sep = ",")
+head(rna_data)
+```
+We can see that the counts file has the geneid representing each gene, the length of the gene, and finally the counts of the gene being expressed across different samples.
+
+All data for counts are in the data frame and now we can just set the gene id as the row identifier and remove length to continue working with the data
+```{r}
+rna_data <- rna_data %>% select(-Length)
+count_data <- rna_data %>% remove_rownames %>% column_to_rownames(var="Geneid")
+head(count_data)
+```
+Load in the meta data with labeled mutations and wild types
+
+The meta data below shows each sample being the index for each row, the associated sample number, the group the sample belongs to which is indicted by either the position of the mutation or wild type, the classification of the tumor, and whether the condition is a mutation or simple wild type.
+
+```{r}
+rna_map_path <- 'rna_map.csv'
+rna_meta_data <- read.csv(rna_map_path)
+head(rna_meta_data)
+meta_data <- rna_meta_data %>% remove_rownames %>% column_to_rownames(var="Sample.Name")
+meta_data
+```
+Now we can check if counts data frame column names match whats in the meta data 
+
+```{r}
+all(colnames(count_data) %in% rownames(meta_data))
+```
+
+```{r}
+all(colnames(count_data) == rownames(meta_data))
+```
+
+Now we create a DESeq object to perform differential expression analysis and print it out to view it
+```{r}
+dds <- DESeqDataSetFromMatrix(countData = count_data,
+                              colData = meta_data,
+                              design = ~ Condition)
+```
+```{r}
+dds
+```
+Dimensions of data are 59251x22 (59251 genes and 22 different samples)
+
+
+There are many low counts and zero values in the dataset so we can filter those out as they may provide little information
+We can see below we go down to 33165 rows
+```{r}
+keep <- rowSums(counts(dds)) >= 10
+dds <- dds[keep,]
+dds
+```
+We now set the reference for the DESeq object to be the wild type (WT), which is what we are comparing against as a control
+```{r}
+dds$Condition <- factor(dds$Condition, ordered = FALSE)
+dds$Condition <- relevel(dds$Condition, ref = "WT")
+```
+Now we can normalize the counts across the different genes
+
+```{r}
+dds <- estimateSizeFactors(dds)
+normalized_counts <- counts(dds, normalized = TRUE)
+```
+Generate a DESeq results table to get log2FoldChange and p-value
+
+```{r}
+dds <- DESeq(dds)
+res <- results(dds)
+res
+```
+
+This is a summary version of the table and the next command gives us the counts of p values < 0.01
+
+```{r}
+summary(res)
+sum(res$padj < 0.01, na.rm=TRUE)
+```
+To look at a stronger level of significance like a p-value of 0.05 and then get the number of rows with a p-val < 0.05 we can do the following command:
+
+```{r}
+res05 <- results(dds, alpha=0.05)
+summary(res05)
+sum(res$padj < 0.05, na.rm=TRUE)
+```
+convert the results to a data frame and do a PCA plot:
+```{r}
+names(colData(dds))
+rld <- rlog(dds)
+plotPCA(rld, intgroup="Tumor.Type")
+plotPCA(rld, intgroup="Condition")
+```
+Based on the PCA plot above we can see that there is a separation on PC1 but the mutations are not separated from wild type. I assume the wild types bound to their respective clusters with the mutations share the same tumor type. This is confirmed by the second PCA plot which shows that there is a clear separation on PC1 between HT1080 and U87MG tumor types.
+
+
+Now we can do a volcano plot by creating a dataframe of our results object and setting columns for upregulated, downregulated, and unchanged genes by using log fold change and p-values. Then we can highlight in red the significant point (p-val <= 0.05). In red we highlight p-vals <= 0.05 and we can visualize how many genes are downregulated and upregulated. It seems like those with higher logfold changes are more significant.
+```{r}
+data <- data.frame(res)
+head(data)
+data <- data %>%
+  mutate(
+  Expression = case_when(log2FoldChange >= log(1) & padj <= 0.05 ~ "Up-regulated",
+  log2FoldChange <= -log(1) & padj <= 0.05 ~ "Down-regulated",
+  TRUE ~ "Unchanged")
+  )
+head(data)
+p2 <- ggplot(data, aes(log2FoldChange, -log(pvalue,10))) + # -log10 conversion
+geom_point(aes(color = Expression), size = 2/5) +
+#geom_hline(yintercept= -log10(0.05), linetype="dashed", linewidth = .4) +
+xlab(expression("log"[2]*"FC")) +
+ylab(expression("-log"[10]*"P-Value")) +
+scale_color_manual(values = c("firebrick3", "black", "firebrick3")) +
+xlim(-4.5, 4.5) +
+theme(legend.position = "none")
+p2
+```
+

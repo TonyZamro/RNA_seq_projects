@@ -1,0 +1,171 @@
+---
+title: "RNA_seq_Part_3"
+author: "Tony Zamro"
+date: "2026-04-27"
+output: html_document
+---
+Part 3:
+
+Load the necessary libraries
+```{r}
+library(Seurat)
+```
+
+```{r}
+library(dplyr)
+library(Seurat)
+library(patchwork)
+```
+Now we load the data that we downloaded and display how many samples and associated features there are
+```{r}
+pbmc.data <- Read10X(data.dir = "/Users/tonyrommelzamro/filtered_gene_bc_matrices/hg19/")
+pbmc <- CreateSeuratObject(counts = pbmc.data, project = "pbmc3k", min.cells = 3, min.features = 200)
+pbmc
+```
+We can also store the percent of mitochondrial genes for QC pruposes in our table
+
+```{r}
+pbmc[["percent.mt"]] <- PercentageFeatureSet(pbmc, pattern = "^MT-")
+head(pbmc)
+```
+We can visualize the qc results via a violin plot to determine filtering
+This tells us where our outliers sit, so the feature plot we may want to set the range to filter between 200 and 2500 and to keep mitochondrial counts low
+we can set the cutoff to around 5% because past that are major outliers
+```{r}
+# Visualize QC metrics as a violin plot
+VlnPlot(pbmc, features = c("nFeature_RNA", "nCount_RNA", "percent.mt"), ncol = 3)
+```
+```{r}
+plot1 <- FeatureScatter(pbmc, feature1 = "nCount_RNA", feature2 = "percent.mt")
+plot2 <- FeatureScatter(pbmc, feature1 = "nCount_RNA", feature2 = "nFeature_RNA")
+plot1 + plot2
+```
+Above just seems to a correlation plot with the r value showing us the strength of the relationship. Features and RNA count are positvely correlated while mitochondria percent
+and RNA count are not really correlated.
+
+Now we can subset the data and filter with our QC standards we established earlier
+```{r}
+pbmc <- subset(pbmc, subset = nFeature_RNA > 200 & nFeature_RNA < 2500 & percent.mt < 5)
+```
+
+Now we just normalize the data to avoid issues with bias
+
+```{r}
+pbmc <- NormalizeData(pbmc, normalization.method = "LogNormalize", scale.factor = 10000)
+```
+We can look at cell to cell variation and look at how the mean changes with the variance and identify highly variable genes in samples:
+```{r}
+pbmc <- FindVariableFeatures(pbmc, selection.method = "vst", nfeatures = 2000)
+
+# Identify the 10 most highly variable genes
+top10 <- head(VariableFeatures(pbmc), 10)
+top10
+# plot variable features with and without labels
+plot1 <- VariableFeaturePlot(pbmc)
+plot2 <- LabelPoints(plot = plot1, points = top10, repel = TRUE)
+plot1 + plot2
+```
+
+As shown above in red about 2000 genes are returned to be highly variable (expressed low in some cells and high in others)
+
+Now we scale the data before doing PCA to make sure that highly expressed genes do not completely dominate
+Below in the PCA plot we can see a somewhat clear separation on PC1 (third graph) between variable genes but the tutorial does not label the clusters
+The second PCA plot displays the two different dimensions and the associated genes. Negative indicates anti-correlation and positive indicates correlation and a clear separation can be observed across the single cell data for variably expressed genes.
+```{r}
+all.genes <- rownames(pbmc)
+pbmc <- ScaleData(pbmc, features = all.genes)
+pbmc <- RunPCA(pbmc, features = VariableFeatures(object = pbmc))
+print(pbmc[["pca"]], dims = 1:5, nfeatures = 5)
+VizDimLoadings(pbmc, dims = 1:2, reduction = "pca")
+DimPlot(pbmc, reduction = "pca") + NoLegend()
+```
+
+We can also plot a heatmap
+
+```{r}
+DimHeatmap(pbmc, dims = 1, cells = 500, balanced = TRUE)
+```
+
+The heatmap shown below shows the results of variable genes up to 15 dimensions. This allows for selection of dimensions for PCA plots. Clearly PC1 and PC2 are the best in clustering your data and the clusters become less distinguishable the higher the dimension.
+```{r}
+DimHeatmap(pbmc, dims = 1:15, cells = 500, balanced = TRUE)
+```
+This plot will show us the best PCs to use when compressing and clustering our dataset
+As shown, up to 10 PCs is what we would want to look at. The rest of the components do not do the best job at explaining the variation in our data.
+
+```{r}
+ElbowPlot(pbmc)
+```
+To cluster the cells together we use the FindNeighbors and FindClusters functions
+```{r}
+pbmc <- FindNeighbors(pbmc, dims = 1:10)
+pbmc <- FindClusters(pbmc, resolution = 0.5)
+head(Idents(pbmc), 5)
+```
+Now we can visualize the clusters we created above
+
+```{r}
+pbmc <- RunUMAP(pbmc, dims = 1:10)
+```
+```{r}
+
+DimPlot(pbmc, reduction = "umap",label = TRUE)
+```
+Above shows the cells grouped together in their respective clusters based on the algorithms applied earlier
+
+Now we can use FindMarkers for DE analysis and find all genetic markers in a given cluster
+
+```{r}
+cluster2.markers <- FindMarkers(pbmc, ident.1 = 2)
+head(cluster2.markers, n = 5)
+```
+We can specificy what might distinguish markers in cluster 5 to cluster 0 and 3
+
+```{r}
+cluster5.markers <- FindMarkers(pbmc, ident.1 = 5, ident.2 = c(0, 3))
+head(cluster5.markers, n = 5)
+```
+The next piece of code gives us the positive markers for each cluster only with a log fold change over 1 (ensuring only positive markers are shown).
+
+```{r}
+pbmc.markers <- FindAllMarkers(pbmc, only.pos = TRUE)
+pbmc.markers %>%
+    group_by(cluster) %>%
+    dplyr::filter(avg_log2FC > 1)
+```
+
+We can visualize the markers we find as well. Here we visualize MS4A1 and CD79A and find that they are more differentially expressed in cluster 3 relative to the other
+clusters.
+
+```{r}
+VlnPlot(pbmc, features = c("MS4A1", "CD79A"))
+```
+We can also do a feature plot to map out where are genes are more expressed relative to other genes.
+
+```{r}
+FeaturePlot(pbmc, features = c("MS4A1", "GNLY", "CD3E", "CD14", "FCER1A", "FCGR3A", "LYZ", "PPBP",
+    "CD8A"))
+```
+
+We can also do a heatmap of the top 20 markers for each cluster.
+
+When examining the heatmap we can visually discern that 1,3,4,5, and 6 are distinct cell types with certain blocks of genes being expressed more highly than others.
+
+```{r}
+pbmc.markers %>%
+    group_by(cluster) %>%
+    dplyr::filter(avg_log2FC > 1) %>%
+    slice_head(n = 10) %>%
+    ungroup() -> top10
+DoHeatmap(pbmc, features = top10$gene) + NoLegend()
+```
+Using cluster IDs we instantiate, we can match them to their respective markers to get a PCA plot of clustered cell types
+
+```{r}
+new.cluster.ids <- c("Naive CD4 T", "CD14+ Mono", "Memory CD4 T", "B", "CD8 T", "FCGR3A+ Mono",
+    "NK", "DC", "Platelet")
+names(new.cluster.ids) <- levels(pbmc)
+pbmc <- RenameIdents(pbmc, new.cluster.ids)
+DimPlot(pbmc, reduction = "umap", label = TRUE, pt.size = 0.5) + NoLegend()
+```
+
